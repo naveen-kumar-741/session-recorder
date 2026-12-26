@@ -3,6 +3,24 @@ export const SCHEMA_VERSION = 1;
 /** Error code: Chrome needs the user to open the extension on the tab before it can be recorded. */
 export const TAB_NOT_ACTIVATED = 'TAB_NOT_ACTIVATED';
 
+/** Error code: the user cancelled the area selection, so nothing needs to be reported. */
+export const SELECTION_CANCELLED = 'SELECTION_CANCELLED';
+
+/** `active-tab` moves the recording along when the user switches tabs. */
+export type CaptureMode = 'tab' | 'active-tab';
+
+/**
+ * The part of the page to record. All four values are fractions of the viewport
+ * *width*. The top left corner of a page stays in place when the viewport gets
+ * shorter (as when Chrome shows its debugging bar), so the area does too.
+ */
+export interface CaptureArea {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export type RecordingStatus =
   | 'idle'
   | 'initializing'
@@ -98,6 +116,14 @@ export interface ExceptionEventPayload {
   unhandledRejection?: boolean;
 }
 
+/** Marks the point where a recording moved to another tab. */
+export interface NavigationEventPayload {
+  title: string;
+  url: string;
+  /** False for pages that cannot be recorded, such as Chrome's own. */
+  recorded: boolean;
+}
+
 export interface VideoChunk {
   id: string;
   sessionId: string;
@@ -123,7 +149,11 @@ export interface ExtensionSettings {
 export interface ActiveRecordingState {
   status: RecordingStatus;
   sessionId: string | null;
+  mode: CaptureMode;
+  /** The tab being recorded. Null while the active tab cannot be recorded. */
   tabId: number | null;
+  /** Every tab the debugger is attached to. */
+  attachedTabIds: number[];
   tabTitle: string;
   tabUrl: string;
   startedAt: number;

@@ -4,14 +4,17 @@ import {
   SCHEMA_VERSION,
   type ConsoleEventPayload,
   type ExceptionEventPayload,
+  type NavigationEventPayload,
   type NetworkEventPayload,
   type Session,
   type SessionEvent,
 } from '../types/session';
+import { convertWebmToMp4 } from './mp4-service';
 
 export type ExportFormat =
   | 'full-zip'
   | 'video-webm'
+  | 'video-mp4'
   | 'logs-json'
   | 'logs-txt'
   | 'network-json'
@@ -40,6 +43,17 @@ export async function exportSessionVideo(sessionId: string): Promise<{ blob: Blo
     { type: session.video.mimeType || 'video/webm' }
   );
   return { blob, filename: `${safeName}.webm` };
+}
+
+export async function exportSessionMp4(
+  sessionId: string,
+  onProgress?: (fraction: number) => void
+): Promise<{ blob: Blob; filename: string }> {
+  const { blob, filename } = await exportSessionVideo(sessionId);
+  return {
+    blob: await convertWebmToMp4(blob, onProgress),
+    filename: filename.replace(/\.webm$/, '.mp4'),
+  };
 }
 
 export async function exportSessionLogsJson(
@@ -124,6 +138,9 @@ export async function exportSessionLogsTxt(sessionId: string): Promise<{ blob: B
             .join('\n')
         );
       }
+    } else if (ev.type === 'navigation') {
+      const p = ev.payload as NavigationEventPayload;
+      lines.push(`${ts} [TAB] ${p.recorded ? `Switched to ${p.title} ${p.url}` : 'Switched to a page that is not recorded'}`);
     }
   }
 
@@ -161,10 +178,12 @@ export async function exportSessionAsZip(sessionId: string): Promise<Blob> {
   const networkEvents = events.filter((e) => e.type === 'network');
   const consoleEvents = events.filter((e) => e.type === 'console');
   const errorEvents = events.filter((e) => e.type === 'exception');
+  const navigationEvents = events.filter((e) => e.type === 'navigation');
 
   zip.file('network/events.json', JSON.stringify(networkEvents, null, 2));
   zip.file('console/events.json', JSON.stringify(consoleEvents, null, 2));
   zip.file('errors/events.json', JSON.stringify(errorEvents, null, 2));
+  zip.file('navigation/events.json', JSON.stringify(navigationEvents, null, 2));
 
   if (chunks.length > 0) {
     const combinedBlob = new Blob(
@@ -234,12 +253,13 @@ export async function importSessionFromZip(
     }));
   };
 
-  const [networkEvents, consoleEvents, errorEvents] = await Promise.all([
+  const [networkEvents, consoleEvents, errorEvents, navigationEvents] = await Promise.all([
     parseEvents('network/events.json'),
     parseEvents('console/events.json'),
     parseEvents('errors/events.json'),
+    parseEvents('navigation/events.json'),
   ]);
-  const allEvents = [...networkEvents, ...consoleEvents, ...errorEvents];
+  const allEvents = [...networkEvents, ...consoleEvents, ...errorEvents, ...navigationEvents];
 
   onProgress?.(70, 'Extracting video recording...');
   const videoFile = zip.file('recording/video.webm');

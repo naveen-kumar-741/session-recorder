@@ -8,6 +8,7 @@
     "offscreen",
     "debugger",
     "tabs",
+    "scripting",
     "activeTab",
     "storage",
     "unlimitedStorage"

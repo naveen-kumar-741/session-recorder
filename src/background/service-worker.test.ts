@@ -63,7 +63,18 @@ function createFakeChrome() {
     listeners,
     offscreenOpen: false,
     offscreenCommands: [] as string[],
-    captureAllowed: true,
+    /** Tabs where the user has clicked the extension icon. */
+    captureAllowed: true as boolean | number[],
+    offscreenMessages: [] as any[],
+    attachedTabs: new Set<number>(),
+    debuggerCommands: [] as { tabId: number; method: string; params: any }[],
+    tabs: [
+      { id: 1, windowId: 1, active: true, url: 'https://a.com/', title: 'A' },
+      { id: 2, windowId: 1, active: false, url: 'https://b.com/?token=abc123', title: 'B' },
+      { id: 3, windowId: 1, active: false, url: 'chrome://newtab/', title: 'New Tab' },
+    ],
+    /** What the user does on the page when asked to select an area. */
+    selectArea: async (): Promise<any> => null,
     getResponseBody: async (): Promise<any> => ({ body: 'ok', base64Encoded: false }),
     api: {} as any,
   };
@@ -89,6 +100,7 @@ function createFakeChrome() {
       sendMessage: async (message: any) => {
         if (message.target !== 'offscreen') return undefined;
         fake.offscreenCommands.push(message.type);
+        fake.offscreenMessages.push(message);
         await tick();
         if (!fake.offscreenOpen) throw new Error('Receiving end does not exist');
         const stats = { totalBytes: 999, chunkCount: 3, mimeType: 'video/webm' };
@@ -105,24 +117,48 @@ function createFakeChrome() {
       },
     },
     debugger: {
-      attach: async () => {},
-      detach: async () => {},
-      sendCommand: async (_target: any, method: string) =>
-        method === 'Network.getResponseBody' ? fake.getResponseBody() : {},
+      attach: async ({ tabId }: any) => {
+        await tick();
+        fake.attachedTabs.add(tabId);
+      },
+      detach: async ({ tabId }: any) => {
+        if (!fake.attachedTabs.delete(tabId)) throw new Error('Debugger is not attached');
+      },
+      sendCommand: async ({ tabId }: any, method: string, params: any) => {
+        fake.debuggerCommands.push({ tabId, method, params });
+        return method === 'Network.getResponseBody' ? fake.getResponseBody() : {};
+      },
       onEvent: event('debuggerEvent'),
       onDetach: event('debuggerDetach'),
     },
     tabs: {
-      get: async (id: number) => ({ id, url: 'https://a.com/', title: 'A' }),
+      get: async (id: number) => fake.tabs.find((tab) => tab.id === id),
+      query: async () => fake.tabs.filter((tab) => tab.active),
+      update: async (id: number) => activateTab(id),
       onRemoved: event('tabRemoved'),
+      onActivated: event('tabActivated'),
+      onUpdated: event('tabUpdated'),
+    },
+    windows: {
+      getLastFocused: async () => ({ id: 1 }),
+      update: async () => {},
+      onFocusChanged: event('windowFocusChanged'),
+      onBoundsChanged: event('windowBoundsChanged'),
+    },
+    scripting: {
+      executeScript: async ({ func }: any) => [
+        { result: func.name === 'selectAreaOnPage' ? await fake.selectArea() : { width: 1000, height: 700 } },
+      ],
     },
     tabCapture: {
-      getMediaStreamId: (_options: any, callback: (id?: string) => void) => {
-        fake.api.runtime.lastError = fake.captureAllowed ? undefined : {
+      getMediaStreamId: ({ targetTabId }: any, callback: (id?: string) => void) => {
+        const { captureAllowed } = fake;
+        const allowed = Array.isArray(captureAllowed) ? captureAllowed.includes(targetTabId) : captureAllowed;
+        fake.api.runtime.lastError = allowed ? undefined : {
               message:
                 'Extension has not been invoked for the current page (see activeTab permission). Chrome pages cannot be captured.',
             };
-        callback(fake.captureAllowed ? 'stream' : undefined);
+        callback(allowed ? `stream-${targetTabId}` : undefined);
       },
     },
   };
@@ -130,6 +166,25 @@ function createFakeChrome() {
 }
 
 let fake: ReturnType<typeof createFakeChrome>;
+
+function activateTab(id: number) {
+  fake.tabs.forEach((tab) => (tab.active = tab.id === id));
+  fake.listeners.tabActivated?.({ tabId: id, windowId: 1 });
+}
+
+/** Stands in for the channel to the offscreen document. */
+class FakeBroadcastChannel {
+  static last: FakeBroadcastChannel | null = null;
+  posted: any[] = [];
+  onmessage: ((event: any) => void) | null = null;
+  constructor() {
+    FakeBroadcastChannel.last = this;
+  }
+  postMessage(message: any) {
+    this.posted.push(message);
+  }
+  close() {}
+}
 
 /**
  * Loads a fresh copy of the service worker, as Chrome does when it wakes one up.
@@ -144,11 +199,12 @@ async function loadWorker() {
 
 const send = (message: any) =>
   new Promise<any>((resolve) => fake.listeners.message(message, {}, (response: any) => resolve(structuredClone(response))));
-const cdp = (method: string, params: any) => fake.listeners.debuggerEvent({ tabId: TAB_ID }, method, params);
-const start = () => send({ type: 'START_RECORDING', tabId: TAB_ID });
+const cdp = (method: string, params: any, tabId = TAB_ID) => fake.listeners.debuggerEvent({ tabId }, method, params);
+const start = (options: any = {}) => send({ type: 'START_RECORDING', tabId: TAB_ID, ...options });
 const stop = () => send({ type: 'STOP_RECORDING' });
 const getState = async () => (await send({ type: 'GET_RECORDING_STATE' })).state;
-const logMessage = (value: string) => cdp('Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value }] });
+const logMessage = (value: string, tabId?: number) =>
+  cdp('Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value }] }, tabId);
 const sendRequest = (requestId: string, request: any = {}) =>
   cdp('Network.requestWillBeSent', {
     requestId,
@@ -171,7 +227,10 @@ beforeEach(async () => {
   fakeDb.failNextSessionPut = false;
   fake = createFakeChrome();
   vi.stubGlobal('chrome', fake.api);
-  vi.stubGlobal('setTimeout', (fn: () => void, ms?: number) => trackTimer(realSetTimeout(fn, ms)));
+  FakeBroadcastChannel.last = null;
+  vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+  // 500 ms is the wait for Chrome's debugging bar, which the fake does not have.
+  vi.stubGlobal('setTimeout', (fn: () => void, ms?: number) => trackTimer(realSetTimeout(fn, ms === 500 ? 0 : ms)));
   vi.stubGlobal('setInterval', (fn: () => void, ms?: number) => trackTimer(realSetInterval(fn, ms)));
   await loadWorker();
 });
@@ -376,5 +435,168 @@ describe('saved events', () => {
 
     expect(fakeDb.events).toHaveLength(2);
     expect(JSON.stringify(fakeDb.events)).not.toMatch(/hunter2|abc123/);
+  });
+});
+
+const messagesOf = (type: string) => fake.offscreenMessages.filter((m) => m.type === type).map((m) => m.payload);
+const savedMessages = () => fakeDb.events.filter((e) => e.type === 'console').map((e) => e.payload.message);
+const savedSwitches = () => fakeDb.events.filter((e) => e.type === 'navigation').map((e) => e.payload);
+
+describe('following the active tab', () => {
+  const follow = () => start({ mode: 'active-tab' });
+  const switchTo = async (id: number) => {
+    activateTab(id);
+    await settle();
+  };
+
+  it('records only the active tab and marks each switch', async () => {
+    fake.captureAllowed = false;
+    expect((await follow()).ok).toBe(true);
+    await logMessage('A1');
+    await logMessage('B in the background', 2);
+    await switchTo(2);
+    await logMessage('B1', 2);
+    await logMessage('A in the background');
+    await switchTo(1);
+    await logMessage('A2');
+    expect((await getState()).tabId).toBe(1);
+    await stop();
+
+    expect(savedMessages()).toEqual(['A1', 'B1', 'A2']);
+    expect(savedSwitches()).toMatchObject([
+      { title: 'B', recorded: true },
+      { title: 'A', recorded: true },
+    ]);
+    expect(JSON.stringify(fakeDb.events)).not.toContain('abc123');
+    expect(savedSessions()[0]).toMatchObject({ status: 'completed', statistics: { consoleMessages: 3 } });
+    expect(fake.attachedTabs.size).toBe(0);
+  });
+
+  it('shows a notice on pages that cannot be recorded, and continues when they can', async () => {
+    await follow();
+    await switchTo(3);
+    expect(messagesOf('OFFSCREEN_SWITCH_TAB').at(-1)).toEqual({ tabId: null, streamId: null });
+    expect(fake.attachedTabs.has(3)).toBe(false);
+    await logMessage('A in the background');
+
+    Object.assign(fake.tabs[2], { url: 'https://c.com/', title: 'C' });
+    fake.listeners.tabUpdated(3, { url: 'https://c.com/' }, fake.tabs[2]);
+    await settle();
+    await logMessage('C1', 3);
+    await stop();
+
+    expect(messagesOf('OFFSCREEN_SWITCH_TAB').at(-1).tabId).toBe(3);
+    expect(savedMessages()).toEqual(['C1']);
+    expect(savedSwitches()).toMatchObject([{ recorded: false, url: '' }, { recorded: true, title: 'C' }]);
+  });
+
+  it('ends on the last tab after switching quickly', async () => {
+    await follow();
+    activateTab(2);
+    activateTab(3);
+    activateTab(2);
+    await settle();
+    expect(await getState()).toMatchObject({ tabId: 2, tabTitle: 'B' });
+  });
+
+  it('forwards frames of the active tab only, and always acknowledges them', async () => {
+    const frame = (tabId: number, ackId: number) => cdp('Page.screencastFrame', { data: 'jpeg', sessionId: ackId }, tabId);
+    const acknowledged = () =>
+      fake.debuggerCommands.filter((c) => c.method === 'Page.screencastFrameAck').map((c) => c.params.sessionId);
+    const starting = follow();
+    await vi.waitFor(() => expect(fake.debuggerCommands.some((c) => c.method === 'Page.startScreencast')).toBe(true));
+    await frame(1, 10);
+    await starting;
+    await switchTo(2);
+    await frame(1, 11);
+    await frame(2, 12);
+
+    const channel = FakeBroadcastChannel.last!;
+    expect(channel.posted.map((m) => [m.tabId, m.ackId])).toEqual([[1, 10], [2, 12]]);
+    expect(acknowledged()).toEqual([11]);
+    channel.onmessage!({ data: { type: 'drawn', tabId: 2, ackId: 12 } });
+    expect(acknowledged()).toEqual([11, 12]);
+  });
+
+  it('completes requests that were running during a switch', async () => {
+    await follow();
+    await sendRequest('r1');
+    await switchTo(2);
+    // Another tab may use the same request ID.
+    await cdp('Network.requestWillBeSent', { requestId: 'r1', type: 'Fetch', request: { url: 'https://b.com/x', method: 'GET', headers: {} } }, 2);
+    await receiveResponse('r1');
+    await finishRequest('r1');
+    await settle();
+    await stop();
+
+    expect(savedRequests()).toMatchObject([
+      { url: 'https://a.com/r1', status: 200 },
+      { url: 'https://b.com/x', pending: true },
+    ]);
+    expect(savedRequests()[0].pending).toBeUndefined();
+  });
+
+  it('continues when the recorded tab is closed', async () => {
+    await follow();
+    fake.listeners.debuggerDetach({ tabId: 1 }, 'target_closed');
+    fake.listeners.tabRemoved(1);
+    await switchTo(2);
+    expect(await getState()).toMatchObject({ status: 'recording', tabId: 2 });
+  });
+
+  it('stops and saves when the user cancels the debugging bar', async () => {
+    await follow();
+    fake.listeners.debuggerDetach({ tabId: 1 }, 'canceled_by_user');
+    await settle();
+    expect(savedSessions()[0].status).toBe('interrupted');
+  });
+
+  it('does not save the addresses of tabs visited during a pause', async () => {
+    await follow();
+    await send({ type: 'PAUSE_RECORDING' });
+    await switchTo(2);
+    await switchTo(1);
+    await send({ type: 'RESUME_RECORDING' });
+    await stop();
+    expect(savedSwitches().map((s) => s.title)).toEqual(['A']);
+  });
+
+  it('records sound only where the user has clicked the icon', async () => {
+    fake.captureAllowed = [1];
+    await follow();
+    expect(messagesOf('OFFSCREEN_START')[0].streamId).toBe('stream-1');
+    await switchTo(2);
+    expect(messagesOf('OFFSCREEN_SWITCH_TAB').at(-1)).toEqual({ tabId: 2, streamId: null });
+
+    fake.captureAllowed = [1, 2];
+    await send({ type: 'POPUP_OPENED' });
+    expect(messagesOf('OFFSCREEN_SWITCH_AUDIO')).toEqual([{ streamId: 'stream-2' }]);
+  });
+});
+
+describe('selecting an area', () => {
+  const area = { x: 0.1, y: 0.2, width: 0.3, height: 0.4 };
+
+  it.each(['tab', 'active-tab'])('records only that area in %s mode', async (mode) => {
+    fake.selectArea = async () => area;
+    expect((await start({ mode, selectArea: true })).ok).toBe(true);
+    expect(messagesOf('OFFSCREEN_START')[0]).toMatchObject({ mode, area });
+  });
+
+  it('starts nothing when the user cancels', async () => {
+    expect(await start({ selectArea: true })).toMatchObject({ ok: false, code: 'SELECTION_CANCELLED' });
+    expect(savedSessions()).toHaveLength(0);
+    expect((await start()).ok).toBe(true);
+    expect(messagesOf('OFFSCREEN_START')[0].area).toBeNull();
+  });
+
+  it('explains why another start is refused in the meantime', async () => {
+    let finish = (_: any) => {};
+    fake.selectArea = () => new Promise((resolve) => (finish = resolve));
+    const first = start({ selectArea: true });
+    await settle();
+    expect((await start()).error).toContain('Finish selecting the area');
+    finish(area);
+    expect((await first).ok).toBe(true);
   });
 });

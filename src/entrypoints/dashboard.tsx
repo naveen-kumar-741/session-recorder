@@ -27,12 +27,15 @@ import {
   exportSessionAsZip,
   exportSessionLogsJson,
   exportSessionLogsTxt,
+  exportSessionMp4,
   exportSessionVideo,
   importSessionFromZip,
   type ExportFormat,
 } from '../services/archive-service';
+import { DEFAULT_CHOICE, RecordingOptions } from '../components/RecordingOptions';
 import { ReplayViewer } from '../features/replay/ReplayViewer';
 import {
+  SELECTION_CANCELLED,
   TAB_NOT_ACTIVATED,
   type ActiveRecordingState,
   type ExtensionSettings,
@@ -71,6 +74,8 @@ function DashboardApp() {
   } | null>(null);
   const [bannerError, setBannerError] = useState<string>('');
   const [tabToActivate, setTabToActivate] = useState<number | null>(null);
+  const [choice, setChoice] = useState(DEFAULT_CHOICE);
+  const [conversion, setConversion] = useState<{ name: string; pct: number } | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [openExportMenuId, setOpenExportMenuId] = useState<string | null>(null);
 
@@ -144,9 +149,10 @@ function DashboardApp() {
     const res = await chrome.runtime.sendMessage({
       type: 'START_RECORDING',
       tabId: selectedTabId,
+      ...choice,
     });
     if (res?.code === TAB_NOT_ACTIVATED) setTabToActivate(selectedTabId);
-    else if (!res?.ok) setBannerError(res?.error || 'Failed to start recording');
+    else if (!res?.ok && res?.code !== SELECTION_CANCELLED) setBannerError(res?.error || 'Failed to start recording');
   };
 
   const handleSwitchToTab = async (tabId: number) => {
@@ -182,6 +188,12 @@ function DashboardApp() {
       } else if (format === 'video-webm') {
         const { blob, filename } = await exportSessionVideo(session.id);
         triggerDownload(blob, filename);
+      } else if (format === 'video-mp4') {
+        setConversion({ name: session.name, pct: 0 });
+        const { blob, filename } = await exportSessionMp4(session.id, (fraction) =>
+          setConversion({ name: session.name, pct: Math.round(fraction * 100) }),
+        );
+        triggerDownload(blob, filename);
       } else if (format === 'logs-json') {
         const { blob, filename } = await exportSessionLogsJson(session.id);
         triggerDownload(blob, filename);
@@ -203,6 +215,8 @@ function DashboardApp() {
       }
     } catch (err) {
       setBannerError((err as Error).message);
+    } finally {
+      if (format === 'video-mp4') setConversion(null);
     }
   };
 
@@ -272,6 +286,15 @@ function DashboardApp() {
         {bannerError && (
           <div className="mb-4 p-3 rounded-md bg-red-50 border border-red-200 text-red-700 text-sm">
             {bannerError}
+          </div>
+        )}
+        {conversion && (
+          <div
+            role="status"
+            className="mb-4 p-3 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-sm"
+          >
+            Converting “{conversion.name}” to MP4: {conversion.pct}%. Keep this
+            page open.
           </div>
         )}
 
@@ -436,9 +459,21 @@ function DashboardApp() {
               banner on the target tab while recording.
             </p>
 
+            {(!recState || recState.status === 'idle') && (
+              <RecordingOptions
+                value={choice}
+                onChange={(next) => {
+                  setChoice(next);
+                  setTabToActivate(null);
+                }}
+              />
+            )}
+
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Target Browser Tab
+                {choice.mode === 'active-tab'
+                  ? 'Start On This Tab'
+                  : 'Target Browser Tab'}
               </label>
               <select
                 value={selectedTabId ?? ''}
@@ -644,6 +679,16 @@ function DashboardApp() {
                                 >
                                   <Film className="w-3.5 h-3.5 text-blue-600" />
                                   Video Alone (.webm)
+                                </button>
+                                <button
+                                  onClick={() =>
+                                    void handleExport(s, 'video-mp4')
+                                  }
+                                  disabled={conversion !== null}
+                                  className="w-full px-3 py-1.5 hover:bg-slate-50 disabled:opacity-50 flex items-center gap-2 text-slate-800 cursor-pointer"
+                                >
+                                  <Film className="w-3.5 h-3.5 text-violet-600" />
+                                  Video Alone (.mp4)
                                 </button>
                                 <div className="my-1 border-t border-slate-100" />
                                 <button
