@@ -32,10 +32,11 @@ import {
   type ExportFormat,
 } from '../services/archive-service';
 import { ReplayViewer } from '../features/replay/ReplayViewer';
-import type {
-  ActiveRecordingState,
-  ExtensionSettings,
-  Session,
+import {
+  TAB_NOT_ACTIVATED,
+  type ActiveRecordingState,
+  type ExtensionSettings,
+  type Session,
 } from '../types/session';
 import '../index.css';
 
@@ -69,6 +70,7 @@ function DashboardApp() {
     stage: string;
   } | null>(null);
   const [bannerError, setBannerError] = useState<string>('');
+  const [tabToActivate, setTabToActivate] = useState<number | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [openExportMenuId, setOpenExportMenuId] = useState<string | null>(null);
 
@@ -138,11 +140,23 @@ function DashboardApp() {
   const handleStartRecording = async () => {
     if (!selectedTabId) return;
     setBannerError('');
+    setTabToActivate(null);
     const res = await chrome.runtime.sendMessage({
       type: 'START_RECORDING',
       tabId: selectedTabId,
     });
-    if (!res?.ok) setBannerError(res?.error || 'Failed to start recording');
+    if (res?.code === TAB_NOT_ACTIVATED) setTabToActivate(selectedTabId);
+    else if (!res?.ok) setBannerError(res?.error || 'Failed to start recording');
+  };
+
+  const handleSwitchToTab = async (tabId: number) => {
+    try {
+      const tab = await chrome.tabs.update(tabId, { active: true });
+      if (tab) await chrome.windows.update(tab.windowId, { focused: true });
+    } catch {
+      setTabToActivate(null);
+      setBannerError('That tab is no longer open. Reload this page to refresh the list.');
+    }
   };
 
   const triggerDownload = (blob: Blob, filename: string) => {
@@ -428,7 +442,10 @@ function DashboardApp() {
               </label>
               <select
                 value={selectedTabId ?? ''}
-                onChange={(e) => setSelectedTabId(Number(e.target.value))}
+                onChange={(e) => {
+                  setSelectedTabId(Number(e.target.value));
+                  setTabToActivate(null);
+                }}
                 disabled={
                   recState?.status === 'recording' ||
                   recState?.status === 'paused'
@@ -442,6 +459,37 @@ function DashboardApp() {
                 ))}
               </select>
             </div>
+
+            {tabToActivate !== null &&
+              (!recState || recState.status === 'idle') && (
+                <div
+                  role="status"
+                  className="bg-amber-50 border border-amber-200 rounded-md p-3 text-xs text-amber-900 flex flex-col gap-2"
+                >
+                  <div className="font-semibold">
+                    Chrome needs one click from you on that tab
+                  </div>
+                  <ol className="list-decimal pl-4 flex flex-col gap-0.5">
+                    <li>Switch to the tab.</li>
+                    <li>
+                      Click the Session Recorder icon in the toolbar. If you
+                      don&apos;t see it, look under the puzzle-piece Extensions
+                      button.
+                    </li>
+                    <li>Press Start Recording in the popup.</li>
+                  </ol>
+                  <p>
+                    The Chrome Web Store and Chrome&apos;s own pages can&apos;t
+                    be recorded.
+                  </p>
+                  <button
+                    onClick={() => void handleSwitchToTab(tabToActivate)}
+                    className="self-start px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-medium rounded-md cursor-pointer"
+                  >
+                    Switch to tab
+                  </button>
+                </div>
+              )}
 
             {recState && recState.status !== 'idle' && (
               <div className="bg-slate-50 border border-slate-200 rounded-md p-3 text-xs grid grid-cols-2 gap-2">

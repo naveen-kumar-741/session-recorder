@@ -1,5 +1,8 @@
 export const SCHEMA_VERSION = 1;
 
+/** Error code: Chrome needs the user to open the extension on the tab before it can be recorded. */
+export const TAB_NOT_ACTIVATED = 'TAB_NOT_ACTIVATED';
+
 export type RecordingStatus =
   | 'idle'
   | 'initializing'
@@ -72,6 +75,8 @@ export interface NetworkEventPayload {
   responseBody?: string;
   responseBodyBase64?: boolean;
   redirectFrom?: string;
+  /** The request had not finished when capture ended. */
+  pending?: boolean;
 }
 
 export interface ConsoleEventPayload {

@@ -100,7 +100,11 @@ export async function exportSessionLogsTxt(sessionId: string): Promise<{ blob: B
     const ts = `[${formatTimestampOffset(ev.relativeTimeMs)}]`;
     if (ev.type === 'network') {
       const p = ev.payload as NetworkEventPayload;
-      const status = p.failureReason ? `FAILED (${p.failureReason})` : `${p.status ?? 'PENDING'}`;
+      const status = p.failureReason
+        ? `FAILED (${p.failureReason})`
+        : p.pending && p.status !== undefined
+          ? `${p.status} (PENDING)`
+          : `${p.status ?? 'PENDING'}`;
       const dur = p.durationMs !== undefined ? ` (${p.durationMs}ms)` : '';
       lines.push(`${ts} [NETWORK] ${p.method} ${status} ${p.url}${dur}`);
       if (p.requestBody) lines.push(`    Request Body: ${p.requestBody}`);

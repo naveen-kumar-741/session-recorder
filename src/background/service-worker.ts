@@ -1,6 +1,7 @@
 import { db, getSettings } from '../database/db';
 import {
   SCHEMA_VERSION,
+  TAB_NOT_ACTIVATED,
   type ActiveRecordingState,
   type ConsoleEventPayload,
   type ExceptionEventPayload,
@@ -41,6 +42,9 @@ let state: ActiveRecordingState = structuredClone(INITIAL_STATE);
 let cachedSettings: ExtensionSettings | null = null;
 let eventBuffer: SessionEvent[] = [];
 let flushTimer: ReturnType<typeof setInterval> | null = null;
+let restorePromise: Promise<void> | null = null;
+let startInFlight: Promise<void> | null = null;
+let stopInFlight: Promise<void> | null = null;
 
 interface PendingRequest {
   url: string;
@@ -56,6 +60,8 @@ interface PendingRequest {
   durationMs?: number;
   encodedDataLength?: number;
   responseHeaders?: Record<string, string>;
+  /** Loading is done and only the response body is still being fetched. */
+  finished?: boolean;
 }
 
 const pendingRequests = new Map<string, PendingRequest>();
@@ -85,11 +91,24 @@ function scheduleCounterSync() {
   }, 250);
 }
 
-async function restoreStateIfNeeded() {
-  const stored = await chrome.storage.session.get('activeRecordingState');
-  if (stored?.activeRecordingState) {
-    state = stored.activeRecordingState;
-  }
+/**
+ * Loads the saved state once per service worker lifetime. After that the
+ * in-memory state is the newest copy: counter writes are debounced, so reading
+ * storage again would roll the counters back.
+ */
+function restoreStateIfNeeded(): Promise<void> {
+  restorePromise ??= (async () => {
+    try {
+      const stored = await chrome.storage.session.get('activeRecordingState');
+      if (stored?.activeRecordingState) {
+        state = stored.activeRecordingState;
+      }
+    } catch (err) {
+      restorePromise = null;
+      throw err;
+    }
+  })();
+  return restorePromise;
 }
 
 function getRelativeTimeMs(now = Date.now()): number {
@@ -98,8 +117,11 @@ function getRelativeTimeMs(now = Date.now()): number {
   return Math.max(0, now - state.startedAt - state.accumulatedPauseMs - activePause);
 }
 
+function isCapturing(): boolean {
+  return state.status === 'recording' || state.status === 'paused';
+}
+
 function enqueueEvent(event: SessionEvent) {
-  if (state.status !== 'recording') return;
   eventBuffer.push(event);
 }
 
@@ -168,10 +190,43 @@ async function detachDebugger(tabId: number) {
   }
 }
 
+/**
+ * Chrome only grants tab capture after the user has opened the extension on that
+ * tab. Host permissions do not replace this, so the user has to be told.
+ */
+function getTabStreamId(tabId: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
+      const message = chrome.runtime.lastError?.message;
+      if (!message && id) {
+        resolve(id);
+      } else if (message?.includes('has not been invoked')) {
+        const error = new Error(
+          'Chrome only allows recording a tab after you click the Session Recorder icon on it. ' +
+            'Go to the tab, click the icon, then press Start Recording. ' +
+            "Chrome's own pages and the Chrome Web Store cannot be recorded."
+        );
+        reject(Object.assign(error, { code: TAB_NOT_ACTIVATED }));
+      } else {
+        reject(new Error(message || 'Failed to get tab stream ID'));
+      }
+    });
+  });
+}
+
 async function startRecording(tabId: number) {
-  if (state.status === 'recording' || state.status === 'paused' || state.status === 'initializing') {
+  if (startInFlight || isCapturing()) {
     throw new Error('A recording is already in progress.');
   }
+  startInFlight = beginRecording(tabId).finally(() => {
+    startInFlight = null;
+  });
+  return startInFlight;
+}
+
+async function beginRecording(tabId: number) {
+  // Let a previous recording finish saving, or its cleanup would reset this one.
+  await stopInFlight?.catch(() => {});
 
   cachedSettings = await getSettings();
   const tab = await chrome.tabs.get(tabId);
@@ -182,6 +237,9 @@ async function startRecording(tabId: number) {
   if (isDomainBlocked(tab.url, cachedSettings.blockedDomains)) {
     throw new Error('This domain is blocked in privacy settings.');
   }
+
+  // Ask before creating a session, so a refusal does not leave an empty one behind.
+  const streamId = await getTabStreamId(tabId);
 
   const sessionId = `sess_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const startedAt = Date.now();
@@ -203,7 +261,6 @@ async function startRecording(tabId: number) {
     },
     counters: { network: 0, console: 0, errors: 0, chunks: 0, bytes: 0 },
   };
-  await persistState();
 
   const initialSession: Session = {
     id: sessionId,
@@ -229,18 +286,10 @@ async function startRecording(tabId: number) {
       errors: 0,
     },
   };
-  await db.sessions.put(initialSession);
 
   try {
-    const streamId = await new Promise<string>((resolve, reject) => {
-      chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
-        if (chrome.runtime.lastError || !id) {
-          reject(new Error(chrome.runtime.lastError?.message || 'Failed to get tab stream ID'));
-        } else {
-          resolve(id);
-        }
-      });
-    });
+    await persistState();
+    await db.sessions.put(initialSession);
 
     await ensureOffscreenDocument();
     const offscreenRes = await chrome.runtime.sendMessage({
@@ -279,12 +328,29 @@ async function startRecording(tabId: number) {
     state.status = 'recording';
     await persistState();
   } catch (err) {
-    state.status = 'failed';
-    state.lastError = (err as Error).message;
-    await db.sessions.update(sessionId, { status: 'failed', endedAt: Date.now() });
-    await persistState();
+    await cleanUpFailedStart(sessionId, tabId, (err as Error).message);
     throw err;
   }
+}
+
+/** Releases everything a failed start may have opened, so a new one can begin. */
+async function cleanUpFailedStart(sessionId: string, tabId: number, lastError: string) {
+  stopEventFlusher();
+  eventBuffer = [];
+  pendingRequests.clear();
+  await detachDebugger(tabId);
+  try {
+    await closeOffscreenDocument();
+  } catch (err) {
+    console.warn('Failed to close the offscreen document after a failed start', err);
+  }
+  try {
+    await db.sessions.update(sessionId, { status: 'failed', endedAt: Date.now() });
+  } catch (err) {
+    console.error('Failed to mark the session as failed', err);
+  }
+  state = { ...structuredClone(INITIAL_STATE), lastError };
+  await persistState();
 }
 
 async function pauseRecording() {
@@ -308,7 +374,21 @@ async function resumeRecording() {
   await persistState();
 }
 
-async function stopRecording(finalStatus: 'completed' | 'interrupted' = 'completed') {
+/**
+ * Several signals can ask for the same stop (closing the tab sends two), so
+ * callers share one run. The first caller decides the final status.
+ */
+function stopRecording(finalStatus: 'completed' | 'interrupted' = 'completed'): Promise<void> {
+  stopInFlight ??= finishRecording(finalStatus).finally(() => {
+    stopInFlight = null;
+  });
+  return stopInFlight;
+}
+
+async function finishRecording(finalStatus: 'completed' | 'interrupted') {
+  // Only wait when needed: otherwise the status must change right away, so that
+  // a start requested next is queued instead of rejected.
+  if (startInFlight) await startInFlight.catch(() => {});
   if (state.status === 'idle' || !state.sessionId) return;
 
   const sessionId = state.sessionId;
@@ -316,6 +396,7 @@ async function stopRecording(finalStatus: 'completed' | 'interrupted' = 'complet
   const endedAt = Date.now();
   const durationMs = getRelativeTimeMs(endedAt);
 
+  saveUnfinishedRequests(sessionId);
   state.status = 'finalizing';
   await persistState();
 
@@ -364,7 +445,18 @@ async function stopRecording(finalStatus: 'completed' | 'interrupted' = 'complet
   await persistState();
 }
 
-function finalizeNetworkEvent(sessionId: string, requestId: string, req: PendingRequest, responseBody?: string, responseBodyBase64?: boolean) {
+function finalizeNetworkEvent(
+  sessionId: string,
+  requestId: string,
+  req: PendingRequest,
+  responseBody?: string,
+  responseBodyBase64?: boolean,
+  pending = false
+) {
+  // Already saved by a stop, or replaced by a newer recording.
+  if (pendingRequests.get(requestId) !== req) return;
+  pendingRequests.delete(requestId);
+
   const now = Date.now();
   const payload: NetworkEventPayload = {
     requestId,
@@ -381,6 +473,7 @@ function finalizeNetworkEvent(sessionId: string, requestId: string, req: Pending
     responseBody,
     responseBodyBase64,
     redirectFrom: req.redirectFrom,
+    pending: pending || undefined,
   };
 
   state.counters.network += 1;
@@ -395,11 +488,32 @@ function finalizeNetworkEvent(sessionId: string, requestId: string, req: Pending
   });
 }
 
+function formatStack(callFrames: any[] | undefined, redactParams: boolean): string | undefined {
+  return callFrames
+    ?.map(
+      (f) =>
+        `at ${f.functionName || '(anonymous)'} (${redactUrl(f.url || '', redactParams)}:${f.lineNumber}:${f.columnNumber})`
+    )
+    .join('\n');
+}
+
+/** Hung requests are often the ones worth seeing, so keep them when recording stops. */
+function saveUnfinishedRequests(sessionId: string) {
+  for (const [requestId, req] of [...pendingRequests]) {
+    finalizeNetworkEvent(sessionId, requestId, req, undefined, undefined, !req.finished);
+  }
+}
+
 chrome.debugger.onEvent.addListener(async (source, method, params: any) => {
   if (!state.sessionId) {
     await restoreStateIfNeeded();
   }
-  if (!state.sessionId || source.tabId !== state.tabId || state.status !== 'recording') return;
+  if (!state.sessionId || source.tabId !== state.tabId || !isCapturing()) return;
+  // While paused, only follow requests that began before the pause. Without this
+  // they would look unfinished when the recording stops.
+  if (state.status === 'paused' && !(method.startsWith('Network.') && pendingRequests.has(params?.requestId))) {
+    return;
+  }
 
   const sessionId = state.sessionId;
   const tabId = state.tabId;
@@ -441,7 +555,7 @@ chrome.debugger.onEvent.addListener(async (source, method, params: any) => {
   } else if (method === 'Network.loadingFinished') {
     const req = pendingRequests.get(params.requestId);
     if (!req) return;
-    pendingRequests.delete(params.requestId);
+    req.finished = true;
 
     const textResourceTypes = new Set(['Fetch', 'XHR', 'Document', 'Script', 'Stylesheet', 'Other']);
     const shouldFetchBody =
@@ -485,6 +599,7 @@ chrome.debugger.onEvent.addListener(async (source, method, params: any) => {
     };
 
     state.counters.network += 1;
+    scheduleCounterSync();
     enqueueEvent({
       id: `${sessionId}_netfail_${params.requestId}_${now}`,
       sessionId,
@@ -518,9 +633,7 @@ chrome.debugger.onEvent.addListener(async (source, method, params: any) => {
       sourceUrl: topFrame?.url ? redactUrl(topFrame.url, redactParams) : undefined,
       lineNumber: topFrame?.lineNumber,
       columnNumber: topFrame?.columnNumber,
-      stackTrace: params.stackTrace?.callFrames
-        ?.map((f: any) => `at ${f.functionName || '(anonymous)'} (${f.url}:${f.lineNumber}:${f.columnNumber})`)
-        .join('\n'),
+      stackTrace: formatStack(params.stackTrace?.callFrames, redactParams),
     };
 
     state.counters.console += 1;
@@ -551,9 +664,7 @@ chrome.debugger.onEvent.addListener(async (source, method, params: any) => {
       sourceUrl: details?.url ? redactUrl(details.url, redactParams) : undefined,
       lineNumber: details?.lineNumber,
       columnNumber: details?.columnNumber,
-      stackTrace: details?.stackTrace?.callFrames
-        ?.map((f: any) => `at ${f.functionName || '(anonymous)'} (${f.url}:${f.lineNumber}:${f.columnNumber})`)
-        .join('\n'),
+      stackTrace: formatStack(details?.stackTrace?.callFrames, redactParams),
     };
 
     state.counters.errors += 1;
@@ -602,8 +713,9 @@ chrome.debugger.onEvent.addListener(async (source, method, params: any) => {
   }
 });
 
-chrome.debugger.onDetach.addListener((source) => {
-  if (source.tabId === state.tabId && (state.status === 'recording' || state.status === 'paused')) {
+chrome.debugger.onDetach.addListener(async (source) => {
+  await restoreStateIfNeeded();
+  if (source.tabId === state.tabId && isCapturing()) {
     state.collectors.network = 'detached';
     state.collectors.console = 'detached';
     state.collectors.errors = 'detached';
@@ -611,8 +723,9 @@ chrome.debugger.onDetach.addListener((source) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId === state.tabId && (state.status === 'recording' || state.status === 'paused')) {
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await restoreStateIfNeeded();
+  if (tabId === state.tabId && isCapturing()) {
     void stopRecording('interrupted');
   }
 });
@@ -621,9 +734,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.target === 'offscreen') return false;
 
   (async () => {
-    await restoreStateIfNeeded();
-
     try {
+      await restoreStateIfNeeded();
+
+      // A late message from an earlier recording must not touch the current one.
+      const isStale = !state.sessionId || message.payload?.sessionId !== state.sessionId;
+      if (message.type?.startsWith('OFFSCREEN_') && isStale) {
+        sendResponse({ ok: true });
+        return;
+      }
+
       switch (message.type) {
         case 'GET_RECORDING_STATE':
           sendResponse({ ok: true, state });
@@ -670,7 +790,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           sendResponse({ ok: false, error: 'Unknown message type' });
       }
     } catch (err) {
-      sendResponse({ ok: false, error: (err as Error).message });
+      const { message: error, code } = err as Error & { code?: string };
+      sendResponse({ ok: false, error, code });
     }
   })();
 

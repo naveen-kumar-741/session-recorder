@@ -45,6 +45,11 @@ function tryPrettyJson(raw?: string): string {
   }
 }
 
+function networkStatusColor(p: NetworkEventPayload): string {
+  if (p.failureReason || (p.status && p.status >= 400)) return 'text-red-600';
+  return p.pending ? 'text-amber-700' : 'text-emerald-700';
+}
+
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
 
@@ -82,12 +87,8 @@ function NetworkInspectorDrawer({
       <div className="flex items-center justify-between px-3 py-2 bg-white border-b border-slate-200">
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-mono text-xs font-bold text-slate-900">{p.method}</span>
-          <span
-            className={`font-mono text-xs font-semibold ${
-              p.failureReason || (p.status && p.status >= 400) ? 'text-red-600' : 'text-emerald-700'
-            }`}
-          >
-            {p.failureReason ? 'FAILED' : p.status}
+          <span className={`font-mono text-xs font-semibold ${networkStatusColor(p)}`}>
+            {p.failureReason ? 'FAILED' : p.pending ? 'PENDING' : p.status}
           </span>
           <span className="font-mono text-xs text-slate-600 truncate" title={p.url}>
             {p.url}
@@ -144,6 +145,9 @@ function NetworkInspectorDrawer({
               )}
               {p.failureReason && (
                 <div className="text-red-600"><span className="text-slate-500">Failure Reason:</span> {p.failureReason}</div>
+              )}
+              {p.pending && (
+                <div className="text-amber-700">Not finished when capture ended</div>
               )}
               {p.redirectFrom && (
                 <div><span className="text-slate-500">Redirected From:</span> {p.redirectFrom}</div>
@@ -593,13 +597,11 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
                           <div className="truncate">
                             <span className="font-semibold mr-1.5">{p.method}</span>
                             <span
-                              className={`mr-1.5 ${
-                                p.failureReason || (p.status && p.status >= 400)
-                                  ? 'text-red-600 font-semibold'
-                                  : 'text-emerald-700'
+                              className={`mr-1.5 ${networkStatusColor(p)} ${
+                                p.failureReason || (p.status && p.status >= 400) ? 'font-semibold' : ''
                               }`}
                             >
-                              {p.failureReason ? 'ERR' : p.status}
+                              {p.failureReason ? 'ERR' : p.pending ? 'PENDING' : p.status}
                             </span>
                             <span>{p.url}</span>
                           </div>
