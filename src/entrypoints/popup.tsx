@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { Circle, ExternalLink, Pause, Play, Square } from 'lucide-react';
+import { DEFAULT_CHOICE, RecordingOptions } from '../components/RecordingOptions';
 import type { ActiveRecordingState } from '../types/session';
 import '../index.css';
 
@@ -9,6 +10,7 @@ function PopupApp() {
   const [activeTab, setActiveTab] = useState<chrome.tabs.Tab | null>(null);
   const [error, setError] = useState<string>('');
   const [elapsed, setElapsed] = useState(0);
+  const [choice, setChoice] = useState(DEFAULT_CHOICE);
 
   useEffect(() => {
     chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
@@ -19,9 +21,13 @@ function PopupApp() {
       if (res?.state) setRecState(res.state);
     });
 
+    chrome.runtime.sendMessage({ type: 'POPUP_OPENED' }).catch(() => {});
+
     const listener = (msg: any) => {
       if (msg?.type === 'RECORDING_STATE_UPDATED') {
         setRecState(msg.payload);
+      } else if (msg?.type === 'AREA_SELECTION_STARTED') {
+        window.close();
       }
     };
     chrome.runtime.onMessage.addListener(listener);
@@ -110,6 +116,8 @@ function PopupApp() {
         </div>
       )}
 
+      {!isActive && <RecordingOptions value={choice} onChange={setChoice} />}
+
       {error && (
         <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded p-2">
           {error}
@@ -119,7 +127,7 @@ function PopupApp() {
       <div className="flex gap-2">
         {!isActive ? (
           <button
-            onClick={() => activeTab?.id && sendCommand('START_RECORDING', { tabId: activeTab.id })}
+            onClick={() => activeTab?.id && sendCommand('START_RECORDING', { tabId: activeTab.id, ...choice })}
             disabled={!activeTab?.id}
             className="w-full inline-flex items-center justify-center gap-1.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-medium py-2 px-3 rounded-md cursor-pointer"
           >

@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Session Recorder",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Local-first browser session recording, CDP diagnostics, and synchronized replay.",
   "permissions": [
     "tabCapture",
     "offscreen",
     "debugger",
     "tabs",
+    "scripting",
     "activeTab",
     "storage",
     "unlimitedStorage"

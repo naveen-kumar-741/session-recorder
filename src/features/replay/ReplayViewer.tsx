@@ -20,12 +20,14 @@ import {
   exportSessionAsZip,
   exportSessionLogsJson,
   exportSessionLogsTxt,
+  exportSessionMp4,
   exportSessionVideo,
   type ExportFormat,
 } from '../../services/archive-service';
 import type {
   ConsoleEventPayload,
   ExceptionEventPayload,
+  NavigationEventPayload,
   NetworkEventPayload,
   Session,
   SessionEvent,
@@ -43,6 +45,11 @@ function tryPrettyJson(raw?: string): string {
   } catch {
     return raw;
   }
+}
+
+function networkStatusColor(p: NetworkEventPayload): string {
+  if (p.failureReason || (p.status && p.status >= 400)) return 'text-red-600';
+  return p.pending ? 'text-amber-700' : 'text-emerald-700';
 }
 
 function CopyButton({ text }: { text: string }) {
@@ -82,12 +89,8 @@ function NetworkInspectorDrawer({
       <div className="flex items-center justify-between px-3 py-2 bg-white border-b border-slate-200">
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-mono text-xs font-bold text-slate-900">{p.method}</span>
-          <span
-            className={`font-mono text-xs font-semibold ${
-              p.failureReason || (p.status && p.status >= 400) ? 'text-red-600' : 'text-emerald-700'
-            }`}
-          >
-            {p.failureReason ? 'FAILED' : p.status}
+          <span className={`font-mono text-xs font-semibold ${networkStatusColor(p)}`}>
+            {p.failureReason ? 'FAILED' : p.pending ? 'PENDING' : p.status}
           </span>
           <span className="font-mono text-xs text-slate-600 truncate" title={p.url}>
             {p.url}
@@ -144,6 +147,9 @@ function NetworkInspectorDrawer({
               )}
               {p.failureReason && (
                 <div className="text-red-600"><span className="text-slate-500">Failure Reason:</span> {p.failureReason}</div>
+              )}
+              {p.pending && (
+                <div className="text-amber-700">Not finished when capture ended</div>
               )}
               {p.redirectFrom && (
                 <div><span className="text-slate-500">Redirected From:</span> {p.redirectFrom}</div>
@@ -231,6 +237,8 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportError, setExportError] = useState('');
+  const [conversionPct, setConversionPct] = useState<number | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -301,8 +309,19 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
   };
 
   const handleDownload = async (format: ExportFormat) => {
-    if (!session) return;
     setExportOpen(false);
+    setExportError('');
+    try {
+      await downloadAs(format);
+    } catch (err) {
+      setExportError((err as Error).message);
+    } finally {
+      if (format === 'video-mp4') setConversionPct(null);
+    }
+  };
+
+  const downloadAs = async (format: ExportFormat) => {
+    if (!session) return;
     const safeName = session.name.replace(/[^a-z0-9-_]+/gi, '_');
     const save = (blob: Blob, filename: string) => {
       const url = URL.createObjectURL(blob);
@@ -317,6 +336,12 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
       save(await exportSessionAsZip(session.id), `${safeName}.zip`);
     } else if (format === 'video-webm') {
       const { blob, filename } = await exportSessionVideo(session.id);
+      save(blob, filename);
+    } else if (format === 'video-mp4') {
+      setConversionPct(0);
+      const { blob, filename } = await exportSessionMp4(session.id, (fraction) =>
+        setConversionPct(Math.round(fraction * 100))
+      );
       save(blob, filename);
     } else if (format === 'logs-json') {
       const { blob, filename } = await exportSessionLogsJson(session.id);
@@ -368,10 +393,11 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
           <div className="relative">
             <button
               onClick={() => setExportOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-900 text-white rounded hover:bg-slate-800 cursor-pointer font-medium"
+              disabled={conversionPct !== null}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-900 text-white rounded hover:bg-slate-800 disabled:opacity-60 cursor-pointer font-medium"
             >
               <Download className="w-3.5 h-3.5" />
-              Download
+              {conversionPct !== null ? `Converting to MP4: ${conversionPct}%` : 'Download'}
               <ChevronDown className="w-3 h-3" />
             </button>
 
@@ -393,6 +419,13 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
                 >
                   <Film className="w-3.5 h-3.5 text-blue-600" />
                   Video Alone (.webm)
+                </button>
+                <button
+                  onClick={() => void handleDownload('video-mp4')}
+                  className="w-full px-3 py-1.5 hover:bg-slate-50 flex items-center gap-2 text-slate-800 cursor-pointer"
+                >
+                  <Film className="w-3.5 h-3.5 text-violet-600" />
+                  Video Alone (.mp4)
                 </button>
                 <div className="my-1 border-t border-slate-100" />
                 <button
@@ -430,6 +463,12 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
         </div>
       </div>
 
+      {exportError && (
+        <div role="alert" className="p-3 rounded-md bg-red-50 border border-red-200 text-red-700 text-xs">
+          {exportError}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-0">
         {/* Video Player Panel */}
         <div className="lg:col-span-6 bg-white border border-slate-200 rounded-lg p-4 flex flex-col gap-3">
@@ -465,7 +504,9 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
                     ? 'bg-red-500'
                     : ev.type === 'network'
                       ? 'bg-blue-500'
-                      : 'bg-amber-500';
+                      : ev.type === 'navigation'
+                        ? 'bg-violet-500'
+                        : 'bg-amber-500';
                 return (
                   <span
                     key={ev.id}
@@ -575,10 +616,12 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
                               ? 'bg-red-100 text-red-700'
                               : ev.type === 'network'
                                 ? 'bg-blue-100 text-blue-700'
-                                : 'bg-slate-100 text-slate-700'
+                                : ev.type === 'navigation'
+                                  ? 'bg-violet-100 text-violet-700'
+                                  : 'bg-slate-100 text-slate-700'
                           }`}
                         >
-                          {ev.type}
+                          {ev.type === 'navigation' ? 'tab' : ev.type}
                         </span>
                       </div>
                       <span className="font-mono text-[11px] text-slate-500">
@@ -593,13 +636,11 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
                           <div className="truncate">
                             <span className="font-semibold mr-1.5">{p.method}</span>
                             <span
-                              className={`mr-1.5 ${
-                                p.failureReason || (p.status && p.status >= 400)
-                                  ? 'text-red-600 font-semibold'
-                                  : 'text-emerald-700'
+                              className={`mr-1.5 ${networkStatusColor(p)} ${
+                                p.failureReason || (p.status && p.status >= 400) ? 'font-semibold' : ''
                               }`}
                             >
-                              {p.failureReason ? 'ERR' : p.status}
+                              {p.failureReason ? 'ERR' : p.pending ? 'PENDING' : p.status}
                             </span>
                             <span>{p.url}</span>
                           </div>
@@ -623,6 +664,15 @@ export function ReplayViewer({ sessionId, onBack }: ReplayViewerProps) {
                               {p.stackTrace}
                             </pre>
                           )}
+                        </div>
+                      );
+                    })()}
+
+                    {ev.type === 'navigation' && (() => {
+                      const p = ev.payload as NavigationEventPayload;
+                      return (
+                        <div className="text-[11px] text-slate-800 truncate" title={p.url}>
+                          {p.recorded ? `Switched to ${p.title}` : 'Switched to a page that is not recorded'}
                         </div>
                       );
                     })()}

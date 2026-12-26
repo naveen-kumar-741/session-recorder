@@ -35,6 +35,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   blockedDomains: [],
   maxSessionSizeMb: 500,
   chunkTimesliceMs: 2000,
+  showControls: true,
 };
 
 export async function getSettings(): Promise<ExtensionSettings> {

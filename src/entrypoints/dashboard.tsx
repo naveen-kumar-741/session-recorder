@@ -27,15 +27,19 @@ import {
   exportSessionAsZip,
   exportSessionLogsJson,
   exportSessionLogsTxt,
+  exportSessionMp4,
   exportSessionVideo,
   importSessionFromZip,
   type ExportFormat,
 } from '../services/archive-service';
+import { DEFAULT_CHOICE, RecordingOptions } from '../components/RecordingOptions';
 import { ReplayViewer } from '../features/replay/ReplayViewer';
-import type {
-  ActiveRecordingState,
-  ExtensionSettings,
-  Session,
+import {
+  SELECTION_CANCELLED,
+  TAB_NOT_ACTIVATED,
+  type ActiveRecordingState,
+  type ExtensionSettings,
+  type Session,
 } from '../types/session';
 import '../index.css';
 
@@ -69,6 +73,9 @@ function DashboardApp() {
     stage: string;
   } | null>(null);
   const [bannerError, setBannerError] = useState<string>('');
+  const [tabToActivate, setTabToActivate] = useState<number | null>(null);
+  const [choice, setChoice] = useState(DEFAULT_CHOICE);
+  const [conversion, setConversion] = useState<{ name: string; pct: number } | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [openExportMenuId, setOpenExportMenuId] = useState<string | null>(null);
 
@@ -138,11 +145,24 @@ function DashboardApp() {
   const handleStartRecording = async () => {
     if (!selectedTabId) return;
     setBannerError('');
+    setTabToActivate(null);
     const res = await chrome.runtime.sendMessage({
       type: 'START_RECORDING',
       tabId: selectedTabId,
+      ...choice,
     });
-    if (!res?.ok) setBannerError(res?.error || 'Failed to start recording');
+    if (res?.code === TAB_NOT_ACTIVATED) setTabToActivate(selectedTabId);
+    else if (!res?.ok && res?.code !== SELECTION_CANCELLED) setBannerError(res?.error || 'Failed to start recording');
+  };
+
+  const handleSwitchToTab = async (tabId: number) => {
+    try {
+      const tab = await chrome.tabs.update(tabId, { active: true });
+      if (tab) await chrome.windows.update(tab.windowId, { focused: true });
+    } catch {
+      setTabToActivate(null);
+      setBannerError('That tab is no longer open. Reload this page to refresh the list.');
+    }
   };
 
   const triggerDownload = (blob: Blob, filename: string) => {
@@ -168,6 +188,12 @@ function DashboardApp() {
       } else if (format === 'video-webm') {
         const { blob, filename } = await exportSessionVideo(session.id);
         triggerDownload(blob, filename);
+      } else if (format === 'video-mp4') {
+        setConversion({ name: session.name, pct: 0 });
+        const { blob, filename } = await exportSessionMp4(session.id, (fraction) =>
+          setConversion({ name: session.name, pct: Math.round(fraction * 100) }),
+        );
+        triggerDownload(blob, filename);
       } else if (format === 'logs-json') {
         const { blob, filename } = await exportSessionLogsJson(session.id);
         triggerDownload(blob, filename);
@@ -189,6 +215,8 @@ function DashboardApp() {
       }
     } catch (err) {
       setBannerError((err as Error).message);
+    } finally {
+      if (format === 'video-mp4') setConversion(null);
     }
   };
 
@@ -258,6 +286,15 @@ function DashboardApp() {
         {bannerError && (
           <div className="mb-4 p-3 rounded-md bg-red-50 border border-red-200 text-red-700 text-sm">
             {bannerError}
+          </div>
+        )}
+        {conversion && (
+          <div
+            role="status"
+            className="mb-4 p-3 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-sm"
+          >
+            Converting “{conversion.name}” to MP4: {conversion.pct}%. Keep this
+            page open.
           </div>
         )}
 
@@ -422,13 +459,28 @@ function DashboardApp() {
               banner on the target tab while recording.
             </p>
 
+            {(!recState || recState.status === 'idle') && (
+              <RecordingOptions
+                value={choice}
+                onChange={(next) => {
+                  setChoice(next);
+                  setTabToActivate(null);
+                }}
+              />
+            )}
+
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Target Browser Tab
+                {choice.mode === 'active-tab'
+                  ? 'Start On This Tab'
+                  : 'Target Browser Tab'}
               </label>
               <select
                 value={selectedTabId ?? ''}
-                onChange={(e) => setSelectedTabId(Number(e.target.value))}
+                onChange={(e) => {
+                  setSelectedTabId(Number(e.target.value));
+                  setTabToActivate(null);
+                }}
                 disabled={
                   recState?.status === 'recording' ||
                   recState?.status === 'paused'
@@ -442,6 +494,37 @@ function DashboardApp() {
                 ))}
               </select>
             </div>
+
+            {tabToActivate !== null &&
+              (!recState || recState.status === 'idle') && (
+                <div
+                  role="status"
+                  className="bg-amber-50 border border-amber-200 rounded-md p-3 text-xs text-amber-900 flex flex-col gap-2"
+                >
+                  <div className="font-semibold">
+                    Chrome needs one click from you on that tab
+                  </div>
+                  <ol className="list-decimal pl-4 flex flex-col gap-0.5">
+                    <li>Switch to the tab.</li>
+                    <li>
+                      Click the Session Recorder icon in the toolbar. If you
+                      don&apos;t see it, look under the puzzle-piece Extensions
+                      button.
+                    </li>
+                    <li>Press Start Recording in the popup.</li>
+                  </ol>
+                  <p>
+                    The Chrome Web Store and Chrome&apos;s own pages can&apos;t
+                    be recorded.
+                  </p>
+                  <button
+                    onClick={() => void handleSwitchToTab(tabToActivate)}
+                    className="self-start px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-medium rounded-md cursor-pointer"
+                  >
+                    Switch to tab
+                  </button>
+                </div>
+              )}
 
             {recState && recState.status !== 'idle' && (
               <div className="bg-slate-50 border border-slate-200 rounded-md p-3 text-xs grid grid-cols-2 gap-2">
@@ -597,6 +680,16 @@ function DashboardApp() {
                                   <Film className="w-3.5 h-3.5 text-blue-600" />
                                   Video Alone (.webm)
                                 </button>
+                                <button
+                                  onClick={() =>
+                                    void handleExport(s, 'video-mp4')
+                                  }
+                                  disabled={conversion !== null}
+                                  className="w-full px-3 py-1.5 hover:bg-slate-50 disabled:opacity-50 flex items-center gap-2 text-slate-800 cursor-pointer"
+                                >
+                                  <Film className="w-3.5 h-3.5 text-violet-600" />
+                                  Video Alone (.mp4)
+                                </button>
                                 <div className="my-1 border-t border-slate-100" />
                                 <button
                                   onClick={() =>
@@ -693,6 +786,21 @@ function DashboardApp() {
                 onChange={async (e) => {
                   setSettings(
                     await updateSettings({ captureAudio: e.target.checked }),
+                  );
+                }}
+              />
+            </label>
+
+            <label className="flex items-center justify-between">
+              <span>
+                Show Recording Controls on the Page (Also Visible in the Video)
+              </span>
+              <input
+                type="checkbox"
+                checked={settings.showControls}
+                onChange={async (e) => {
+                  setSettings(
+                    await updateSettings({ showControls: e.target.checked }),
                   );
                 }}
               />
