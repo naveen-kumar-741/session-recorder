@@ -144,6 +144,8 @@ export interface ExtensionSettings {
   blockedDomains: string[];
   maxSessionSizeMb: number;
   chunkTimesliceMs: number;
+  /** Show the recording status with Pause and Stop buttons on the recorded page. */
+  showControls: boolean;
 }
 
 export interface ActiveRecordingState {
@@ -152,6 +154,8 @@ export interface ActiveRecordingState {
   mode: CaptureMode;
   /** The tab being recorded. Null while the active tab cannot be recorded. */
   tabId: number | null;
+  /** The part of the page being recorded, or null for the whole page. */
+  area: CaptureArea | null;
   /** Every tab the debugger is attached to. */
   attachedTabIds: number[];
   tabTitle: string;

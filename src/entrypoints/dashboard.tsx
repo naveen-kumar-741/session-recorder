@@ -792,6 +792,21 @@ function DashboardApp() {
             </label>
 
             <label className="flex items-center justify-between">
+              <span>
+                Show Recording Controls on the Page (Also Visible in the Video)
+              </span>
+              <input
+                type="checkbox"
+                checked={settings.showControls}
+                onChange={async (e) => {
+                  setSettings(
+                    await updateSettings({ showControls: e.target.checked }),
+                  );
+                }}
+              />
+            </label>
+
+            <label className="flex items-center justify-between">
               <span>Capture Request Payloads & Response Bodies</span>
               <input
                 type="checkbox"

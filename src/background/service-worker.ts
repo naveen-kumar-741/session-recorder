@@ -17,6 +17,7 @@ import {
 import { FRAME_CHANNEL, type FrameMessage } from '../utils/frame-channel';
 import { isDomainBlocked, redactBody, redactHeaders, redactString, redactUrl } from '../utils/redaction';
 import { selectAreaOnPage } from './area-selector';
+import { updateRecordingControls, type RecordingControlsState } from './recording-controls';
 
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 
@@ -28,6 +29,7 @@ const INITIAL_STATE: ActiveRecordingState = {
   sessionId: null,
   mode: 'tab',
   tabId: null,
+  area: null,
   attachedTabIds: [],
   tabTitle: '',
   tabUrl: '',
@@ -60,6 +62,7 @@ let isSelectingArea = false;
 let frameChannel: BroadcastChannel | null = null;
 let tabSyncQueue: Promise<void> = Promise.resolve();
 let switchedWhilePaused = false;
+let shownStatus = '';
 
 interface PendingRequest {
   requestId: string;
@@ -94,6 +97,34 @@ async function persistState() {
   }
   await chrome.storage.session.set({ activeRecordingState: state });
   broadcastState();
+  showStatus();
+}
+
+/** Shows on the extension icon and on the recorded page whether a recording is running. */
+function showStatus() {
+  const { status, tabId } = state;
+  // The state is also saved when only its counters have changed.
+  const newStatus = `${status}:${tabId}`;
+  if (newStatus === shownStatus) return;
+  shownStatus = newStatus;
+
+  void chrome.action.setBadgeText({ text: status === 'recording' ? 'REC' : status === 'paused' ? 'II' : '' });
+  void chrome.action.setBadgeTextColor({ color: '#ffffff' });
+  void chrome.action.setBadgeBackgroundColor({ color: status === 'paused' ? '#64748b' : '#dc2626' });
+  if (tabId !== null && status !== 'initializing') void updateControls(tabId, isCapturing());
+}
+
+async function updateControls(tabId: number, isVisible: boolean) {
+  const controls: RecordingControlsState | null = isVisible
+    ? { isPaused: state.status === 'paused', elapsedMs: getRelativeTimeMs(), area: state.area }
+    : null;
+  cachedSettings ??= await getSettings();
+  if (!cachedSettings.showControls) return;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, func: updateRecordingControls, args: [controls] });
+  } catch {
+    // The tab was closed, or its page does not allow scripts. The badge is still there.
+  }
 }
 
 function broadcastState() {
@@ -325,6 +356,7 @@ async function followActiveTab() {
   state.tabId = null;
   if (previousTabId !== null) {
     chrome.debugger.sendCommand({ tabId: previousTabId }, 'Page.stopScreencast').catch(() => {});
+    void updateControls(previousTabId, false);
   }
 
   if (canRecord && !state.attachedTabIds.includes(tab.id)) {
@@ -444,6 +476,7 @@ async function beginRecording(tabId: number, options: StartOptions) {
     sessionId,
     mode,
     tabId,
+    area,
     attachedTabIds: [],
     tabTitle: tab.title || 'Untitled Tab',
     tabUrl: redactUrl(tab.url || '', cachedSettings.redactQueryParams),
@@ -979,9 +1012,15 @@ chrome.windows.onBoundsChanged.addListener(async () => {
 
 chrome.tabs.onActivated.addListener(onActiveTabMayHaveChanged);
 chrome.windows.onFocusChanged.addListener(onActiveTabMayHaveChanged);
-chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
+chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   // A new address can make a page recordable or not, for example when leaving the new tab page.
   if (tab.active && (change.url || change.title || change.status === 'complete')) void onActiveTabMayHaveChanged();
+  // The controls disappear with the old page. Wait until the new one has loaded,
+  // because some pages break when elements are added earlier.
+  if (change.status === 'complete') {
+    await restoreStateIfNeeded();
+    if (isCapturing() && tabId === state.tabId) await updateControls(tabId, true);
+  }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

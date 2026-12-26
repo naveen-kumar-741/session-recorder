@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const TAB_ID = 1;
 
@@ -6,6 +6,7 @@ const fakeDb = vi.hoisted(() => ({
   sessions: new Map<string, any>(),
   events: [] as any[],
   failNextSessionPut: false,
+  showControls: true,
 }));
 
 const realSetTimeout = globalThis.setTimeout;
@@ -51,6 +52,7 @@ vi.mock('../database/db', () => ({
     blockedDomains: [],
     maxSessionSizeMb: 500,
     chunkTimesliceMs: 2000,
+    showControls: fakeDb.showControls,
   }),
 }));
 
@@ -66,6 +68,9 @@ function createFakeChrome() {
     /** Tabs where the user has clicked the extension icon. */
     captureAllowed: true as boolean | number[],
     offscreenMessages: [] as any[],
+    badge: '',
+    /** What each tab was last told to show; null means the controls were removed. */
+    controls: {} as Record<number, any>,
     attachedTabs: new Set<number>(),
     debuggerCommands: [] as { tabId: number; method: string; params: any }[],
     tabs: [
@@ -146,9 +151,21 @@ function createFakeChrome() {
       onBoundsChanged: event('windowBoundsChanged'),
     },
     scripting: {
-      executeScript: async ({ func }: any) => [
-        { result: func.name === 'selectAreaOnPage' ? await fake.selectArea() : { width: 1000, height: 700 } },
-      ],
+      executeScript: async ({ func, args, target }: any) => {
+        if (func.name === 'selectAreaOnPage') return [{ result: await fake.selectArea() }];
+        if (func.name === 'updateRecordingControls') {
+          fake.controls[target.tabId] = args[0];
+          return [{}];
+        }
+        return [{ result: { width: 1000, height: 700 } }];
+      },
+    },
+    action: {
+      setBadgeText: async ({ text }: any) => {
+        fake.badge = text;
+      },
+      setBadgeTextColor: async () => {},
+      setBadgeBackgroundColor: async () => {},
     },
     tabCapture: {
       getMediaStreamId: ({ targetTabId }: any, callback: (id?: string) => void) => {
@@ -598,5 +615,85 @@ describe('selecting an area', () => {
     expect((await start()).error).toContain('Finish selecting the area');
     finish(area);
     expect((await first).ok).toBe(true);
+  });
+});
+
+describe('showing that a recording is running', () => {
+  afterEach(() => {
+    fakeDb.showControls = true;
+  });
+
+  it('shows controls on the page and a badge until the recording stops', async () => {
+    await start();
+    await settle();
+    expect(fake.controls[1]).toMatchObject({ isPaused: false, area: null });
+    expect(fake.badge).toBe('REC');
+
+    await send({ type: 'PAUSE_RECORDING' });
+    await settle();
+    expect(fake.controls[1]).toMatchObject({ isPaused: true });
+    expect(fake.badge).toBe('II');
+
+    await stop();
+    await settle();
+    expect(fake.controls[1]).toBeNull();
+    expect(fake.badge).toBe('');
+  });
+
+  it('moves the controls to the active tab', async () => {
+    await start({ mode: 'active-tab' });
+    await settle();
+    activateTab(2);
+    await settle();
+    expect(fake.controls[1]).toBeNull();
+    expect(fake.controls[2]).toMatchObject({ isPaused: false });
+
+    // Nothing can be shown on Chrome's own pages, so the badge has to do.
+    activateTab(3);
+    await settle();
+    expect(fake.controls[2]).toBeNull();
+    expect(fake.controls).not.toHaveProperty('3');
+    expect(fake.badge).toBe('REC');
+  });
+
+  it('shows the controls again after the page was reloaded, but only while recording', async () => {
+    const reload = async (id: number) => {
+      delete fake.controls[id];
+      fake.listeners.tabUpdated(id, { status: 'complete' }, fake.tabs[id - 1]);
+      await settle();
+    };
+    await start();
+    await settle();
+    await reload(1);
+    expect(fake.controls[1]).toMatchObject({ isPaused: false });
+    await reload(2);
+    expect(fake.controls).not.toHaveProperty('2');
+
+    await stop();
+    await reload(1);
+    expect(fake.controls).not.toHaveProperty('1');
+  });
+
+  it('knows the selected area, to stay out of it', async () => {
+    const area = { x: 0.1, y: 0.2, width: 0.3, height: 0.4 };
+    fake.selectArea = async () => area;
+    await start({ selectArea: true });
+    await settle();
+    expect(fake.controls[1].area).toEqual(area);
+  });
+
+  it('only shows the badge when the controls are turned off', async () => {
+    fakeDb.showControls = false;
+    await start();
+    await settle();
+    expect(fake.controls).toEqual({});
+    expect(fake.badge).toBe('REC');
+  });
+
+  it('leaves no badge behind when a start fails', async () => {
+    fake.captureAllowed = false;
+    expect((await start()).ok).toBe(false);
+    expect(fake.badge).toBe('');
+    expect(fake.controls).toEqual({});
   });
 });
